@@ -1,0 +1,43 @@
+
+rules:
+  - id: python-dangerous-eval
+    pattern: eval(...)
+    message: Avoid eval() because it may execute untrusted code.
+    languages: [python]
+    severity: ERROR
+
+  - id: python-dangerous-exec
+    pattern: exec(...)
+    message: Avoid exec() with untrusted input.
+    languages: [python]
+    severity: ERROR
+
+  - id: python-os-system
+    pattern: os.system(...)
+    message: Potential command injection. Validate input and avoid shell execution.
+    languages: [python]
+    severity: WARNING
+
+  - id: python-shell-injection
+    pattern: subprocess.$FUNC(..., shell=True, ...)
+    message: Using shell=True may introduce command injection risks.
+    languages: [python]
+    severity: ERROR
+
+  - id: python-insecure-deserialization
+    pattern: pickle.loads(...)
+    message: Deserializing untrusted pickle data may execute arbitrary code.
+    languages: [python]
+    severity: ERROR
+
+  - id: python-disabled-ssl-verification
+    pattern: requests.$METHOD(..., verify=False, ...)
+    message: SSL certificate verification is disabled.
+    languages: [python]
+    severity: WARNING
+
+  - id: python-insecure-md5
+    pattern: hashlib.md5(...)
+    message: MD5 is unsuitable for security-sensitive hashing.
+    languages: [python]
+    severity: WARNING

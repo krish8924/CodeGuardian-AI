@@ -4,12 +4,16 @@ import hashlib
 import subprocess
 import json
 import tempfile
+import platform
 
 from fastapi import FastAPI, HTTPException, Request, BackgroundTasks
 from dotenv import load_dotenv
 from github import Github
 from ai_analyzer import analyze_security_findings
-
+from fastapi.middleware.cors import CORSMiddleware
+from auto_fix.fix_routes import router as auto_fix_router
+from agents.supervisor_agent import run_supervisor
+from agents.agent_routes import router as agent_router
 
 load_dotenv()
 
@@ -19,6 +23,18 @@ app = FastAPI(
     version="1.0.0"
 )
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+app.include_router(agent_router)
+app.include_router(auto_fix_router)
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
 GITHUB_WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET")
 
@@ -60,6 +76,107 @@ def github_test():
         raise HTTPException(
             status_code=500,
             detail=str(e)
+        )
+
+@app.get("/github/repositories")
+def get_github_repositories():
+
+    try:
+        user = github.get_user()
+
+        repositories = user.get_repos(
+            visibility="all",
+            sort="updated",
+            direction="desc"
+        )
+
+        result = []
+
+        for repo in repositories:
+
+            result.append({
+                "id": repo.id,
+                "name": repo.name,
+                "full_name": repo.full_name,
+                "owner": repo.owner.login,
+                "description": repo.description,
+                "language": repo.language or "Unknown",
+                "default_branch": repo.default_branch,
+                "stars": repo.stargazers_count,
+                "visibility": (
+                    "Private" if repo.private else "Public"
+                ),
+                "updated_at": (
+                    repo.updated_at.isoformat()
+                    if repo.updated_at else None
+                ),
+                "html_url": repo.html_url
+            })
+
+        return {
+            "status": "success",
+            "github_username": user.login,
+            "total_repositories": len(result),
+            "repositories": result
+        }
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=502,
+            detail=f"GitHub API error: {str(e)}"
+        )
+
+
+@app.get("/github/repositories/{owner}/{repo}/pulls")
+def get_repository_pull_requests(owner: str, repo: str):
+
+    try:
+        repository = github.get_repo(f"{owner}/{repo}")
+
+        pull_requests = repository.get_pulls(
+            state="all",
+            sort="updated",
+            direction="desc"
+        )
+
+        result = []
+
+        for pr in pull_requests:
+            result.append({
+                "id": pr.id,
+                "number": pr.number,
+                "title": pr.title,
+                "description": pr.body or "",
+                "author": pr.user.login,
+                "repository": repository.name,
+                "owner": owner,
+                "branch": pr.head.ref,
+                "target": pr.base.ref,
+                "status": pr.state,
+                "merged_at": (
+                    pr.merged_at.isoformat()
+                    if pr.merged_at else None
+                ),
+                "draft": pr.draft,
+                "additions": pr.additions,
+                "deletions": pr.deletions,
+                "changed_files": pr.changed_files,
+                "created_at": pr.created_at.isoformat(),
+                "updated_at": pr.updated_at.isoformat(),
+                "html_url": pr.html_url
+            })
+
+        return {
+            "status": "success",
+            "repository": f"{owner}/{repo}",
+            "total_pull_requests": len(result),
+            "pull_requests": result
+        }
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=502,
+            detail=f"GitHub API error: {str(e)}"
         )
 
 
@@ -446,26 +563,71 @@ def detect_language(filename: str):
 
     return languages.get(extension, "Unknown")
 
+
+
 def run_semgrep(folder_path: str):
 
     try:
+        print(f"Starting Semgrep scan: {folder_path}")
+
         result = subprocess.run(
             [
                 "semgrep",
-                "--config=auto",
+                "scan",
+                "--config=p/security-audit",
                 "--json",
-                folder_path
+                "--quiet",
+                "--no-git-ignore",
+                "--metrics=off",
+                "--jobs=1",
+                ".",
             ],
+            cwd=folder_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
-            errors="replace"
+            errors="replace",
+            timeout=120,
         )
 
-        return json.loads(result.stdout)
+        if result.returncode not in (0, 1):
+            print(f"Semgrep exit code: {result.returncode}")
+            print(f"Semgrep stderr: {result.stderr[:2000]}")
+
+            raise RuntimeError(
+                f"Semgrep exited with code {result.returncode}"
+            )
+
+        if not result.stdout.strip():
+            raise RuntimeError(
+                "Semgrep returned empty JSON output."
+            )
+
+        scan_results = json.loads(result.stdout)
+
+        if not isinstance(scan_results, dict):
+            raise RuntimeError("Invalid Semgrep response.")
+
+        if not isinstance(scan_results.get("results"), list):
+            raise RuntimeError("Missing Semgrep results.")
+
+        print(
+            f"Semgrep completed: "
+            f"{len(scan_results['results'])} findings"
+        )
+
+        return scan_results
+
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(
+            "Semgrep scan timed out after 120 seconds."
+        )
 
     except Exception as e:
-        raise RuntimeError(f"Semgrep scan failed: {str(e)}")
+        raise RuntimeError(
+            f"Semgrep scan failed: {str(e)}"
+        ) from e
+
 
 @app.get("/security/semgrep-test")
 def semgrep_test():
@@ -734,9 +896,10 @@ def run_bandit(folder_path: str):
 
 def run_gitleaks(folder_path: str):
     try:
+
         result = subprocess.run(
             [
-                "gitleaks",
+                "gitleaks",  #write only gitleaks for deployment
                 "dir",
                 folder_path,
                 "--report-format",
@@ -898,3 +1061,72 @@ def scan_pr_security(owner: str, repo: str, pr_number: int):
             status_code=500,
             detail=str(e)
         ) 
+
+
+
+@app.get("/github/pr/{owner}/{repo}/{pr_number}/multi-agent")
+def analyze_pr_with_agents(
+    owner: str,
+    repo: str,
+    pr_number: int,
+):
+    try:
+        repository = github.get_repo(f"{owner}/{repo}")
+        pull_request = repository.get_pull(pr_number)
+
+        source_files = []
+        skipped_files = []
+
+        # Fetch changed Python files from the PR head
+        for changed_file in pull_request.get_files():
+
+            if changed_file.status == "removed":
+                continue
+
+            if not changed_file.filename.endswith(".py"):
+                continue
+
+            try:
+                content_file = pull_request.head.repo.get_contents(
+                    changed_file.filename,
+                    ref=pull_request.head.sha,
+                )
+
+                content = content_file.decoded_content.decode(
+                    "utf-8",
+                    errors="replace",
+                )
+
+                source_files.append({
+                    "filename": changed_file.filename,
+                    "content": content,
+                    "status": changed_file.status,
+                    "patch": changed_file.patch or "",
+                })
+
+            except Exception:
+                skipped_files.append(changed_file.filename)
+
+        # Execute the multi-agent workflow
+        report = run_supervisor(
+            owner=owner,
+            repo=repo,
+            pr_number=pr_number,
+            source_files=source_files,
+        )
+
+        report["analyzed_files"] = len(source_files)
+        report["skipped_files"] = skipped_files
+
+        if skipped_files and report["status"] == "success":
+            report["status"] = "partial"
+
+        return report
+
+    except Exception as error:
+        print(f"Multi-agent analysis failed: {type(error).__name__}")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Multi-agent analysis failed.",
+        )
